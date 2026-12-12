@@ -6,12 +6,13 @@ Runs point-in-time Feast joins, value-skew checks, cohort fairness gate, and art
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
 import subprocess
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -179,26 +180,78 @@ class TrainingPipeline:
         When ``auto_promote`` is False the challenger is still registered and gated but
         promotion is left to the caller, so orchestration can own the alias transition.
         """
+        tracing_enabled = self._configure_mlflow_tracing()
+        try:
+            with self._trace_span(
+                f"train:{self.model_name}",
+                enabled=tracing_enabled,
+                inputs={
+                    "model_name": self.model_name,
+                    "store_type": self.store_type,
+                    "domain": self.domain,
+                    "test_size": test_size,
+                    "num_boost_round": num_boost_round,
+                },
+            ) as root_span:
+                result = self._train_impl(
+                    test_size=test_size,
+                    random_state=random_state,
+                    num_boost_round=num_boost_round,
+                    auto_promote=auto_promote,
+                    tracing_enabled=tracing_enabled,
+                )
+                if root_span is not None:
+                    root_span.set_outputs(
+                        {
+                            "gate_passed": result.gate_passed,
+                            "promoted": result.promoted,
+                            "holdout_auc": result.holdout_auc,
+                            "rows_used": result.rows_used,
+                        }
+                    )
+                return result
+        finally:
+            if tracing_enabled:
+                import mlflow
+
+                mlflow.flush_trace_async_logging()
+
+    def _train_impl(
+        self,
+        *,
+        test_size: float,
+        random_state: int,
+        num_boost_round: int,
+        auto_promote: bool,
+        tracing_enabled: bool,
+    ) -> TrainingResult:
         started_at = datetime.now(UTC).isoformat()
         target_col = self._domain_spec.target_column
 
         # 1. Read entity spine and fetch leak-free point-in-time joined snapshot from FeatureStore
-        entity_source = self.feature_store.read_feature_group(self._domain_spec.entity_group)
-        if entity_source.empty:
-            return self._empty_result()
+        with self._trace_span(
+            "feast_point_in_time_join",
+            enabled=tracing_enabled,
+            inputs={"feature_groups": list(self._domain_spec.feature_groups)},
+        ) as join_span:
+            entity_source = self.feature_store.read_feature_group(self._domain_spec.entity_group)
+            if entity_source.empty:
+                return self._empty_result()
 
-        spine_cols = [*self._domain_spec.entity_keys, EVENT_TIMESTAMP_COL]
-        entity_df = entity_source.loc[:, spine_cols].drop_duplicates().reset_index(drop=True)
-        df = self.feature_store.get_historical_features(
-            entity_df,
-            self._domain_spec.feature_groups,
-            exclude_labels=False,
-        )
-        if df.empty:
-            return self._empty_result()
-        df = self._ensure_domain_target(df, target_col=target_col, random_state=random_state)
-        if target_col not in df.columns:
-            return self._empty_result()
+            spine_cols = [*self._domain_spec.entity_keys, EVENT_TIMESTAMP_COL]
+            entity_df = entity_source.loc[:, spine_cols].drop_duplicates().reset_index(drop=True)
+            df = self.feature_store.get_historical_features(
+                entity_df,
+                self._domain_spec.feature_groups,
+                exclude_labels=False,
+            )
+            if df.empty:
+                return self._empty_result()
+            df = self._ensure_domain_target(df, target_col=target_col, random_state=random_state)
+            if target_col not in df.columns:
+                return self._empty_result()
+            if join_span is not None:
+                join_span.set_outputs({"rows": len(df), "columns": len(df.columns)})
 
         # 2. Temporal split: train on earlier rows, holdout on latest rows
         df = df.sort_values(
@@ -209,12 +262,21 @@ class TrainingPipeline:
         holdout_df = df.iloc[cutoff:].reset_index(drop=True)
 
         # 3. Pre-training statistical value-skew & finiteness check
-        skew_report = check_value_skew(
-            train_df,
-            holdout_df,
-            target_column=target_col,
-            config=self._value_skew_config,
-        )
+        with self._trace_span(
+            "value_skew_check",
+            enabled=tracing_enabled,
+            inputs={"train_rows": len(train_df), "holdout_rows": len(holdout_df)},
+        ) as skew_span:
+            skew_report = check_value_skew(
+                train_df,
+                holdout_df,
+                target_column=target_col,
+                config=self._value_skew_config,
+            )
+            if skew_span is not None:
+                skew_span.set_outputs(
+                    {"passed": skew_report.passed, "findings": len(skew_report.findings)}
+                )
         dataset_sha = self._compute_dataset_sha256(df)
         run_id = self._build_run_id(dataset_sha)
         run_dir = self._resolve_run_dir(run_id)
@@ -249,33 +311,59 @@ class TrainingPipeline:
                 onnx_bytes = b""
                 holdout_probs = np.zeros(len(holdout_df), dtype=np.float64)
             else:
-                convergence_passed, onnx_bytes, max_abs_diff, serving_smoke_passed = (
-                    self._fit_and_export(
-                        X_train=X_train,
-                        y_train=y_train,
-                        X_holdout=X_holdout,
-                        y_holdout=y_holdout,
-                        num_boost_round=num_boost_round,
-                        random_state=random_state,
+                with self._trace_span(
+                    "lightgbm_train_and_onnx_export",
+                    enabled=tracing_enabled,
+                    inputs={"train_shape": list(X_train.shape), "num_boost_round": num_boost_round},
+                ) as train_span:
+                    convergence_passed, onnx_bytes, max_abs_diff, serving_smoke_passed = (
+                        self._fit_and_export(
+                            X_train=X_train,
+                            y_train=y_train,
+                            X_holdout=X_holdout,
+                            y_holdout=y_holdout,
+                            num_boost_round=num_boost_round,
+                            random_state=random_state,
+                        )
                     )
-                )
+                    if train_span is not None:
+                        train_span.set_outputs(
+                            {
+                                "convergence_passed": convergence_passed,
+                                "onnx_max_abs_diff": max_abs_diff,
+                                "serving_smoke_passed": serving_smoke_passed,
+                            }
+                        )
                 holdout_probs = self._predict_native(X_holdout)
                 nan_inf_passed = nan_inf_passed and bool(np.isfinite(holdout_probs).all())
 
         # 5. Evaluate Credit Risk & Cohort Fairness Validation Gate
         current_champion = self.model_registry.get_champion(self.model_name)
-        gate_result = evaluate_credit_risk_gate(
-            holdout_df=holdout_df,
-            y_true=y_holdout,
-            y_prob=holdout_probs,
-            onnx_max_abs_diff=max_abs_diff,
-            convergence_passed=convergence_passed,
-            nan_inf_passed=nan_inf_passed,
-            value_skew_passed=skew_report.passed,
-            serving_smoke_passed=serving_smoke_passed,
-            current_champion=current_champion,
-            config=self._gate_config,
-        )
+        with self._trace_span(
+            "validation_gate",
+            enabled=tracing_enabled,
+            inputs={"has_champion": current_champion is not None},
+        ) as gate_span:
+            gate_result = evaluate_credit_risk_gate(
+                holdout_df=holdout_df,
+                y_true=y_holdout,
+                y_prob=holdout_probs,
+                onnx_max_abs_diff=max_abs_diff,
+                convergence_passed=convergence_passed,
+                nan_inf_passed=nan_inf_passed,
+                value_skew_passed=skew_report.passed,
+                serving_smoke_passed=serving_smoke_passed,
+                current_champion=current_champion,
+                config=self._gate_config,
+            )
+            if gate_span is not None:
+                gate_span.set_outputs(
+                    {
+                        "passed": gate_result.passed,
+                        "roc_auc": gate_result.roc_auc,
+                        "reasons": list(gate_result.reasons),
+                    }
+                )
 
         # 6. Persist artifacts and register @challenger only when training built a bundle
         if not can_fit or not onnx_bytes or not self.preprocessor.is_fitted:
@@ -671,8 +759,38 @@ class TrainingPipeline:
             params=MappingProxyType(params),
             model_description=model_description,
             validation_report_path=report_path,
+            native_model_obj=self._native_model,
             metrics=MappingProxyType(metrics),
         )
+
+    def _configure_mlflow_tracing(self) -> bool:
+        tracking_uri = getattr(self.model_registry, "tracking_uri", None)
+        experiment_name = getattr(self.model_registry, "experiment_name", None)
+        if not tracking_uri or not experiment_name:
+            return False
+        import mlflow
+
+        mlflow.set_tracking_uri(str(tracking_uri))
+        mlflow.set_experiment(str(experiment_name))
+        return True
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _trace_span(
+        name: str,
+        *,
+        enabled: bool,
+        inputs: dict[str, Any] | None = None,
+    ) -> Iterator[Any]:
+        if not enabled:
+            yield None
+            return
+        import mlflow
+
+        with mlflow.start_span(name=name) as span:
+            if inputs is not None:
+                span.set_inputs(inputs)
+            yield span
 
     @staticmethod
     def _compute_dataset_sha256(df: pd.DataFrame) -> str:

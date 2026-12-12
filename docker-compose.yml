@@ -61,6 +61,31 @@ services:
       - feast_data:/app/feature_repo/data:ro
       - model_artifacts:/app/artifacts/models
 
+  jupyter:
+    profiles:
+      - explore
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.jupyter
+      additional_contexts:
+        feature_store: ../ml-system-feature-pipeline
+    depends_on:
+      mlflow:
+        condition: service_healthy
+    environment:
+      <<: *feast-env
+      MODEL_ARTIFACT_DIR: /app/artifacts/models
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MLFLOW_UI_URL: http://localhost:5000
+      MLFLOW_EXPERIMENT_NAME: ${MLFLOW_EXPERIMENT_NAME:-financial_training_pipeline}
+      MLFLOW_DISABLE_AGENT_HINT: "1"
+    ports:
+      - "8888:8888"
+    volumes:
+      - ./notebooks:/app/notebooks
+      - feast_data:/app/feature_repo/data:ro
+      - model_artifacts:/app/artifacts/models:ro
+
 volumes:
   feast_data:
     external: true

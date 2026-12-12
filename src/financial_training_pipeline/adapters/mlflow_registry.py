@@ -9,6 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
 
+import mlflow
 from mlflow.entities.model_registry import ModelVersion
 from mlflow.exceptions import MlflowException
 from mlflow.tracking import MlflowClient
@@ -170,6 +171,14 @@ class MlflowModelRegistry:
                         mlflow_run_id,
                         str(report_path),
                         artifact_path=_ARTIFACT_BUNDLE_DIR,
+                    )
+            if model.native_model_obj is not None:
+                mlflow.set_tracking_uri(self.tracking_uri)
+                mlflow.set_experiment(self.experiment_name)
+                with mlflow.start_run(run_id=mlflow_run_id):
+                    mlflow.lightgbm.log_model(
+                        model.native_model_obj,
+                        name=model.model_name,
                     )
         except Exception:
             self._client.set_terminated(mlflow_run_id, status="FAILED")

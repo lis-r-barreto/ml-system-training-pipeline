@@ -49,6 +49,7 @@ class RegisteredModel:
     params: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     model_description: str | None = None
     validation_report_path: str | None = None
+    native_model_obj: object | None = None
     metrics: Mapping[str, float] = field(default_factory=lambda: MappingProxyType({}))
 
 

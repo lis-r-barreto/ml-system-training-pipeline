@@ -1,4 +1,4 @@
-.PHONY: install lint format-check typecheck test check up down train train-all mlflow clean
+.PHONY: install lint format-check typecheck test check up down train train-all notebook mlflow clean
 
 install:
 	uv sync --extra train --extra dev
@@ -34,6 +34,9 @@ train-all:
 	FEATURE_STORE_TYPE=batch FEATURE_DOMAIN=fraud $(MAKE) train
 	FEATURE_STORE_TYPE=batch FEATURE_DOMAIN=churn $(MAKE) train
 	FEATURE_STORE_TYPE=real_time FEATURE_DOMAIN=fraud $(MAKE) train
+
+notebook:
+	docker compose --profile explore up --build -d jupyter
 
 clean:
 	rm -rf .coverage .pytest_cache .mypy_cache .ruff_cache htmlcov mlruns mlartifacts artifacts || true
