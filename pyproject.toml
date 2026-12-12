@@ -55,7 +55,7 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 python_version = "3.12"
 strict = true
 packages = ["financial_training_pipeline"]
-mypy_path = "src"
+mypy_path = ["src", "../ml-system-feature-pipeline/src"]
 warn_unused_configs = true
 disallow_untyped_defs = true
 
