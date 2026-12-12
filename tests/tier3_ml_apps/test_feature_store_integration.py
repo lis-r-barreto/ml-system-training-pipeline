@@ -8,14 +8,15 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
-
-from financial_training_pipeline.adapters.feast_store import FeastFeatureStore
-from financial_training_pipeline.adapters.mlflow_registry import MlflowModelRegistry
-from financial_training_pipeline.core.contracts import (
+from financial_feature_store.adapters.feast_store import FeastFeatureStore
+from financial_feature_store.core.contracts import (
     CARD_WINDOW_AGGS_CONTRACT,
     CREDIT_APPLICATIONS_CONTRACT,
     CUSTOMER_PROFILES_CONTRACT,
 )
+from financial_feature_store.domains import FeatureDomain, FeatureStoreType
+
+from financial_training_pipeline.adapters.mlflow_registry import MlflowModelRegistry
 from financial_training_pipeline.training.pipeline import run_stage1_training
 
 pytest.importorskip("lightgbm")
@@ -110,7 +111,21 @@ def test_read_only_feast_store_raises_when_unpopulated(tmp_path: Path) -> None:
         )
 
 
-def test_training_consumes_feast_store_and_registers_mlflow_champion(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("store_type", "domain", "expected_model"),
+    [
+        ("batch", "credit", "credit_risk_batch"),
+        ("batch", "fraud", "fraud_batch"),
+        ("batch", "churn", "churn_batch"),
+        ("real_time", "fraud", "fraud_online"),
+    ],
+)
+def test_training_consumes_feast_store_and_registers_mlflow_champion(
+    tmp_path: Path,
+    store_type: FeatureStoreType,
+    domain: FeatureDomain,
+    expected_model: str,
+) -> None:
     repo_path = tmp_path / "feature_repo"
     data_dir = repo_path / "data"
     _populate_feast_store(repo_path, data_dir)
@@ -122,11 +137,16 @@ def test_training_consumes_feast_store_and_registers_mlflow_champion(tmp_path: P
         repo_path=repo_path,
         data_dir=data_dir,
         artifact_dir=artifact_dir,
+        store_type=store_type,
+        domain=domain,
         mlflow_tracking_uri=tracking_uri,
         mlflow_experiment="test_training_integration",
         executor="local_docker",
     )
 
+    assert result.model_name == expected_model
+    assert result.store_type == store_type
+    assert result.domain == domain
     assert result.rows_used > 0
     assert result.challenger_registered is True
     assert result.registry_backend == "mlflow"
@@ -136,7 +156,7 @@ def test_training_consumes_feast_store_and_registers_mlflow_champion(tmp_path: P
         experiment_name="test_training_integration",
     )
     if result.promoted:
-        champion = registry.get_champion("credit_risk_batch")
+        champion = registry.get_champion(expected_model)
         assert champion is not None
         assert champion.version == result.champion_version
         assert champion.executor == "local_docker"

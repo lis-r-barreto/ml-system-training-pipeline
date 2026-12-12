@@ -10,15 +10,15 @@ import numpy as np
 import onnxruntime as ort
 import pandas as pd
 import pytest
-from mlflow.tracking import MlflowClient
-
-from financial_training_pipeline.adapters import MlflowModelRegistry
-from financial_training_pipeline.adapters.in_memory import InMemoryFeatureStore
-from financial_training_pipeline.core.contracts import (
+from financial_feature_store.adapters.in_memory import InMemoryFeatureStore
+from financial_feature_store.core.contracts import (
     CARD_WINDOW_AGGS_CONTRACT,
     CREDIT_APPLICATIONS_CONTRACT,
     CUSTOMER_PROFILES_CONTRACT,
 )
+from mlflow.tracking import MlflowClient
+
+from financial_training_pipeline.adapters import MlflowModelRegistry
 from financial_training_pipeline.ports.model_registry import ModelRegistry, RegisteredModel
 from financial_training_pipeline.training.pipeline import TrainingPipeline
 from financial_training_pipeline.training.preprocessor import TabularPreprocessor

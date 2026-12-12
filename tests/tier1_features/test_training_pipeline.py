@@ -8,14 +8,14 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
-
-from financial_training_pipeline.adapters.in_memory import InMemoryFeatureStore
-from financial_training_pipeline.adapters.in_memory_model_registry import InMemoryModelRegistry
-from financial_training_pipeline.core.contracts import (
+from financial_feature_store.adapters.in_memory import InMemoryFeatureStore
+from financial_feature_store.core.contracts import (
     CARD_WINDOW_AGGS_CONTRACT,
     CREDIT_APPLICATIONS_CONTRACT,
     CUSTOMER_PROFILES_CONTRACT,
 )
+
+from financial_training_pipeline.adapters.in_memory_model_registry import InMemoryModelRegistry
 from financial_training_pipeline.training.pipeline import TrainingPipeline, run_stage1_training
 
 pytest.importorskip("lightgbm")

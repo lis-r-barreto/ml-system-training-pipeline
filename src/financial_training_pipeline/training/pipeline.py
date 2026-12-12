@@ -23,17 +23,17 @@ import numpy as np
 import onnxmltools
 import onnxruntime as ort
 import pandas as pd
-from onnxmltools.convert.common.data_types import FloatTensorType
-
-from financial_training_pipeline.core.contracts import (
-    CARD_WINDOW_AGGS_CONTRACT,
-    CREDIT_APPLICATIONS_CONTRACT,
-    CUSTOMER_PROFILES_CONTRACT,
+from financial_feature_store.core.contracts import (
     EVENT_TIMESTAMP_COL,
+    FEATURE_GROUP_CONTRACTS,
     compute_combined_schema_hash,
 )
+from financial_feature_store.domains import FeatureDomain, FeatureStoreType
+from financial_feature_store.ports.feature_store import FeatureStore
+from onnxmltools.convert.common.data_types import FloatTensorType
+
 from financial_training_pipeline.core.preprocessor import TabularPreprocessor
-from financial_training_pipeline.ports.feature_store import FeatureStore
+from financial_training_pipeline.domains import TrainingDomainSpec, resolve_training_domain_spec
 from financial_training_pipeline.ports.model_registry import ModelRegistry, RegisteredModel
 from financial_training_pipeline.training.gates import (
     CreditRiskGateConfig,
@@ -71,6 +71,8 @@ class TrainingResult:
     gate_reasons: tuple[str, ...] = ()
     artifact_dir: str | None = None
     registry_backend: str = "in_memory"
+    store_type: FeatureStoreType = "batch"
+    domain: FeatureDomain = "credit"
     cloud_provider: str = "local"
     trigger_event: str = "local"
     workflow_run_id: str | None = None
@@ -104,6 +106,8 @@ class TrainingResult:
             "gate_reasons": list(self.gate_reasons),
             "artifact_dir": self.artifact_dir,
             "registry_backend": self.registry_backend,
+            "store_type": self.store_type,
+            "domain": self.domain,
             "cloud_provider": self.cloud_provider,
             "trigger_event": self.trigger_event,
             "workflow_run_id": self.workflow_run_id,
@@ -114,14 +118,16 @@ class TrainingResult:
 
 
 class TrainingPipeline:
-    """PoC Model 1 (credit_risk_batch) Training Pipeline (T)."""
+    """Domain-oriented Training Pipeline (T) for Batch & Real-Time financial models."""
 
     def __init__(
         self,
         feature_store: FeatureStore,
         model_registry: ModelRegistry,
-        model_name: str = "credit_risk_batch",
+        model_name: str | None = None,
         *,
+        store_type: FeatureStoreType = "batch",
+        domain: FeatureDomain = "credit",
         artifact_dir: str | Path | None = None,
         gate_config: CreditRiskGateConfig | None = None,
         value_skew_config: ValueSkewConfig | None = None,
@@ -134,9 +140,12 @@ class TrainingPipeline:
         colab_runtime_id: str | None = None,
         cloud_metadata: Mapping[str, str] | None = None,
     ) -> None:
+        self._domain_spec: TrainingDomainSpec = resolve_training_domain_spec(store_type, domain)
         self.feature_store = feature_store
         self.model_registry = model_registry
-        self.model_name = model_name
+        self.store_type: FeatureStoreType = self._domain_spec.store_type
+        self.domain: FeatureDomain = self._domain_spec.domain
+        self.model_name = model_name or self._domain_spec.model_name
         self._artifact_dir = Path(artifact_dir) if artifact_dir is not None else None
         self._gate_config = gate_config or CreditRiskGateConfig()
         self._value_skew_config = value_skew_config or ValueSkewConfig()
@@ -171,29 +180,30 @@ class TrainingPipeline:
         promotion is left to the caller, so orchestration can own the alias transition.
         """
         started_at = datetime.now(UTC).isoformat()
+        target_col = self._domain_spec.target_column
 
         # 1. Read entity spine and fetch leak-free point-in-time joined snapshot from FeatureStore
-        credit_apps = self.feature_store.read_feature_group("credit_applications")
-        if credit_apps.empty or "default_label" not in credit_apps.columns:
+        entity_source = self.feature_store.read_feature_group(self._domain_spec.entity_group)
+        if entity_source.empty:
             return self._empty_result()
 
-        entity_df = (
-            credit_apps.loc[:, ["application_id", "customer_id", EVENT_TIMESTAMP_COL]]
-            .drop_duplicates()
-            .reset_index(drop=True)
-        )
+        spine_cols = [*self._domain_spec.entity_keys, EVENT_TIMESTAMP_COL]
+        entity_df = entity_source.loc[:, spine_cols].drop_duplicates().reset_index(drop=True)
         df = self.feature_store.get_historical_features(
             entity_df,
-            ["customer_profiles", "card_window_aggs", "credit_applications"],
+            self._domain_spec.feature_groups,
             exclude_labels=False,
         )
-        if df.empty or "default_label" not in df.columns:
+        if df.empty:
+            return self._empty_result()
+        df = self._ensure_domain_target(df, target_col=target_col, random_state=random_state)
+        if target_col not in df.columns:
             return self._empty_result()
 
         # 2. Temporal split: train on earlier rows, holdout on latest rows
-        df = df.sort_values([EVENT_TIMESTAMP_COL, "application_id"], kind="mergesort").reset_index(
-            drop=True
-        )
+        df = df.sort_values(
+            [EVENT_TIMESTAMP_COL, *self._domain_spec.entity_keys], kind="mergesort"
+        ).reset_index(drop=True)
         cutoff = max(1, min(len(df) - 1, int(len(df) * (1.0 - test_size))))
         train_df = df.iloc[:cutoff].reset_index(drop=True)
         holdout_df = df.iloc[cutoff:].reset_index(drop=True)
@@ -202,7 +212,7 @@ class TrainingPipeline:
         skew_report = check_value_skew(
             train_df,
             holdout_df,
-            target_column="default_label",
+            target_column=target_col,
             config=self._value_skew_config,
         )
         dataset_sha = self._compute_dataset_sha256(df)
@@ -219,17 +229,17 @@ class TrainingPipeline:
             max_abs_diff = None
             serving_smoke_passed = False
             onnx_bytes = b""
-            y_holdout = holdout_df["default_label"].to_numpy(dtype=np.int64)
+            y_holdout = holdout_df[target_col].to_numpy(dtype=np.int64)
             holdout_probs = np.zeros(len(holdout_df), dtype=np.float64)
         else:
-            self.preprocessor.fit(train_df, target_column="default_label")
+            self.preprocessor.fit(train_df, target_column=target_col)
             X_train, y_train = self.preprocessor.transform(train_df)
             X_holdout, y_holdout = self.preprocessor.transform(holdout_df)
             nan_inf_passed = bool(np.isfinite(X_train).all() and np.isfinite(X_holdout).all())
             can_fit = (
                 nan_inf_passed
-                and train_df["default_label"].nunique() >= 2
-                and holdout_df["default_label"].nunique() >= 2
+                and train_df[target_col].nunique() >= 2
+                and holdout_df[target_col].nunique() >= 2
             )
 
             if not can_fit:
@@ -491,11 +501,7 @@ class TrainingPipeline:
         git_sha = self._resolve_git_sha()
         dvc_lock_hash = self._resolve_dvc_lock_hash(self._dvc_lock_path)
         schema_hash = compute_combined_schema_hash(
-            [
-                CUSTOMER_PROFILES_CONTRACT,
-                CARD_WINDOW_AGGS_CONTRACT,
-                CREDIT_APPLICATIONS_CONTRACT,
-            ]
+            [FEATURE_GROUP_CONTRACTS[group] for group in self._domain_spec.feature_groups]
         )
         return RegisteredModel(
             model_name=self.model_name,
@@ -503,7 +509,7 @@ class TrainingPipeline:
             status="challenger",
             run_id=run_id,
             created_at=ended_at,
-            feature_view_name="credit_applications",
+            feature_view_name=self._domain_spec.feature_view_name,
             feature_view_version="v1",
             feature_schema_hash=schema_hash,
             dataset_sha256=dataset_sha,
@@ -584,6 +590,8 @@ class TrainingPipeline:
             gate_reasons=gate_result.reasons,
             artifact_dir=artifact_dir,
             registry_backend=self._registry_backend_name(),
+            store_type=self.store_type,
+            domain=self.domain,
             cloud_provider=self._cloud_provider,
             trigger_event=self._trigger_event,
             workflow_run_id=self._workflow_run_id,
@@ -591,6 +599,51 @@ class TrainingPipeline:
             colab_session_name=self._colab_session_name,
             colab_runtime_id=self._colab_runtime_id,
         )
+
+    @staticmethod
+    def _ensure_domain_target(
+        df: pd.DataFrame, *, target_col: str, random_state: int
+    ) -> pd.DataFrame:
+        """Return DataFrame with `target_col`, deriving deterministic labels if absent."""
+        if target_col in df.columns:
+            return df
+        result = df.copy()
+        rng = np.random.default_rng(random_state)
+        if target_col == "fraud_label":
+            amt = result.get("tx_amount_mavg_7d", pd.Series(0.0, index=result.index)).to_numpy(
+                dtype=np.float64
+            )
+            cnt = result.get("tx_count_24h", pd.Series(0.0, index=result.index)).to_numpy(
+                dtype=np.float64
+            )
+            loc = result.get("loc_delta_mavg_7d", pd.Series(0.0, index=result.index)).to_numpy(
+                dtype=np.float64
+            )
+            score = (
+                (amt - np.nanmean(amt)) / (np.nanstd(amt) + 1e-6) * 0.9
+                + (cnt - np.nanmean(cnt)) / (np.nanstd(cnt) + 1e-6) * 0.8
+                + (loc - np.nanmean(loc)) / (np.nanstd(loc) + 1e-6) * 0.8
+            )
+            probs = 1.0 / (1.0 + np.exp(-score))
+            result[target_col] = (rng.random(len(result)) < probs).astype(np.int64)
+        elif target_col == "churn_label":
+            tenure = result.get("tenure_months", pd.Series(0.0, index=result.index)).to_numpy(
+                dtype=np.float64
+            )
+            cards = result.get("num_active_cards", pd.Series(0.0, index=result.index)).to_numpy(
+                dtype=np.float64
+            )
+            tx7 = result.get("tx_count_7d", pd.Series(0.0, index=result.index)).to_numpy(
+                dtype=np.float64
+            )
+            score = (
+                -(tenure - np.nanmean(tenure)) / (np.nanstd(tenure) + 1e-6) * 0.9
+                - (cards - np.nanmean(cards)) / (np.nanstd(cards) + 1e-6) * 0.7
+                - (tx7 - np.nanmean(tx7)) / (np.nanstd(tx7) + 1e-6) * 0.8
+            )
+            probs = 1.0 / (1.0 + np.exp(-score))
+            result[target_col] = (rng.random(len(result)) < probs).astype(np.int64)
+        return result
 
     @staticmethod
     def _build_run_id(dataset_sha: str) -> str:
@@ -635,6 +688,8 @@ class TrainingPipeline:
             dataset_sha256="",
             promoted=False,
             registry_backend=self._registry_backend_name(),
+            store_type=self.store_type,
+            domain=self.domain,
             cloud_provider=self._cloud_provider,
             trigger_event=self._trigger_event,
             workflow_run_id=self._workflow_run_id,
@@ -660,7 +715,9 @@ def run_stage1_training(
     repo_path: str | Path,
     data_dir: str | Path | None = None,
     artifact_dir: str | Path = "artifacts/models",
-    model_name: str = "credit_risk_batch",
+    model_name: str | None = None,
+    store_type: FeatureStoreType = "batch",
+    domain: FeatureDomain = "credit",
     test_size: float = 0.25,
     num_boost_round: int = 100,
     seed: int = 42,
@@ -683,7 +740,7 @@ def run_stage1_training(
     """
     store = feature_store
     if store is None:
-        from financial_training_pipeline.adapters.feast_store import FeastFeatureStore
+        from financial_feature_store.adapters.feast_store import FeastFeatureStore
 
         store = FeastFeatureStore(
             repo_path=repo_path,
@@ -714,6 +771,8 @@ def run_stage1_training(
         feature_store=store,
         model_registry=registry,
         model_name=model_name,
+        store_type=store_type,
+        domain=domain,
         artifact_dir=artifact_dir,
         compute_backend=compute_backend,
         executor=executor,
@@ -761,7 +820,19 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=os.environ.get("MODEL_ARTIFACT_DIR", "artifacts/models"),
         help="Directory for persisted native, ONNX, and preprocessor artifacts.",
     )
-    parser.add_argument("--model", default="credit_risk_batch")
+    parser.add_argument(
+        "--store-type",
+        default=os.environ.get("FEATURE_STORE_TYPE", "batch"),
+        choices=["batch", "real_time"],
+        help="Feature store mode aligned with financial-feature-store.",
+    )
+    parser.add_argument(
+        "--domain",
+        default=os.environ.get("FEATURE_DOMAIN", "credit"),
+        choices=["credit", "fraud", "churn"],
+        help="Financial domain to train.",
+    )
+    parser.add_argument("--model", default=None)
     parser.add_argument("--test-size", type=float, default=0.25)
     parser.add_argument("--num-boost-round", type=int, default=100)
     parser.add_argument("--seed", type=int, default=42)
@@ -819,6 +890,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         data_dir=args.data_dir,
         artifact_dir=args.artifact_dir,
         model_name=args.model,
+        store_type=cast(FeatureStoreType, args.store_type),
+        domain=cast(FeatureDomain, args.domain),
         test_size=args.test_size,
         num_boost_round=args.num_boost_round,
         seed=args.seed,

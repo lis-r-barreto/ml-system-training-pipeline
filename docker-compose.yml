@@ -38,11 +38,15 @@ services:
     build:
       context: .
       dockerfile: docker/Dockerfile.train
+      additional_contexts:
+        feature_store: ../ml-system-feature-pipeline
     depends_on:
       mlflow:
         condition: service_healthy
     environment:
       <<: *feast-env
+      FEATURE_STORE_TYPE: ${FEATURE_STORE_TYPE:-batch}
+      FEATURE_DOMAIN: ${FEATURE_DOMAIN:-credit}
       MODEL_ARTIFACT_DIR: /app/artifacts/models
       TRAINING_EXECUTOR: local_docker
       MLFLOW_TRACKING_URI: http://mlflow:5000
