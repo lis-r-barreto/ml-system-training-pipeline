@@ -39,6 +39,16 @@ class RegisteredModel:
     cloud_provider: str | None = None
     cloud_trigger_event: str | None = None
     cloud_workflow_run_id: str | None = None
+    store_type: str | None = None
+    domain: str | None = None
+    target_column: str | None = None
+    feature_groups: tuple[str, ...] = ()
+    gate_passed: bool | None = None
+    gate_reasons: tuple[str, ...] = ()
+    gate_flags: Mapping[str, bool] = field(default_factory=lambda: MappingProxyType({}))
+    params: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    model_description: str | None = None
+    validation_report_path: str | None = None
     metrics: Mapping[str, float] = field(default_factory=lambda: MappingProxyType({}))
 
 

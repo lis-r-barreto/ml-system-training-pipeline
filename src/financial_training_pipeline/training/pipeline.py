@@ -296,6 +296,15 @@ class TrainingPipeline:
             )
 
         native_path, onnx_path, preproc_path = self._persist_artifacts(run_dir, onnx_bytes)
+        report_path = self._persist_validation_report(
+            run_dir=run_dir,
+            run_id=run_id,
+            dataset_sha=dataset_sha,
+            rows_used=len(df),
+            train_rows=len(train_df),
+            holdout_rows=len(holdout_df),
+            gate_result=gate_result,
+        )
 
         # 7. Register challenger with full lineage metadata and promote only if gate passes
         ended_at = datetime.now(UTC).isoformat()
@@ -303,9 +312,15 @@ class TrainingPipeline:
             run_id=run_id,
             dataset_sha=dataset_sha,
             df=df,
+            train_rows=len(train_df),
+            holdout_rows=len(holdout_df),
+            test_size=test_size,
+            random_state=random_state,
+            num_boost_round=num_boost_round,
             native_path=native_path,
             onnx_path=onnx_path,
             preproc_path=preproc_path,
+            report_path=report_path,
             started_at=started_at,
             ended_at=ended_at,
             gate_result=gate_result,
@@ -485,15 +500,79 @@ class TrainingPipeline:
 
         return str(native_path), str(onnx_path), str(preproc_path)
 
+    def _persist_validation_report(
+        self,
+        *,
+        run_dir: Path,
+        run_id: str,
+        dataset_sha: str,
+        rows_used: int,
+        train_rows: int,
+        holdout_rows: int,
+        gate_result: CreditRiskGateResult,
+    ) -> str:
+        report_path = run_dir / "validation_report.json"
+        payload = {
+            "model_name": self.model_name,
+            "run_id": run_id,
+            "store_type": self.store_type,
+            "domain": self.domain,
+            "target_column": self._domain_spec.target_column,
+            "feature_groups": list(self._domain_spec.feature_groups),
+            "tutorial_source": self._domain_spec.feature_spec.tutorial_source,
+            "dataset_sha256": dataset_sha,
+            "rows_used": rows_used,
+            "train_rows": train_rows,
+            "holdout_rows": holdout_rows,
+            "gate_passed": gate_result.passed,
+            "gate_reasons": list(gate_result.reasons),
+            "flags": {
+                "parity_passed": gate_result.parity_passed,
+                "convergence_passed": gate_result.convergence_passed,
+                "nan_inf_passed": gate_result.nan_inf_passed,
+                "value_skew_passed": gate_result.value_skew_passed,
+                "serving_smoke_passed": gate_result.serving_smoke_passed,
+                "fairness_passed": gate_result.fairness_passed,
+                "champion_comparison_passed": gate_result.champion_comparison_passed,
+            },
+            "metrics": {
+                "roc_auc": gate_result.roc_auc,
+                "default_recall": gate_result.default_recall,
+                "brier_score": gate_result.brier_score,
+                "onnx_max_abs_diff": gate_result.onnx_max_abs_diff,
+                "min_cohort_recall": gate_result.min_cohort_recall,
+                "max_cohort_recall_gap": gate_result.max_cohort_recall_gap,
+            },
+            "cohort_slices": [
+                {
+                    "dimension": s.dimension,
+                    "cohort": s.cohort,
+                    "sample_count": s.sample_count,
+                    "positive_count": s.positive_count,
+                    "recall": s.recall,
+                    "evaluated": s.evaluated,
+                }
+                for s in gate_result.cohort_slices
+            ],
+        }
+        report_path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+        return str(report_path)
+
     def _build_registered_model(
         self,
         *,
         run_id: str,
         dataset_sha: str,
         df: pd.DataFrame,
+        train_rows: int,
+        holdout_rows: int,
+        test_size: float,
+        random_state: int,
+        num_boost_round: int,
         native_path: str,
         onnx_path: str,
         preproc_path: str,
+        report_path: str,
         started_at: str,
         ended_at: str,
         gate_result: CreditRiskGateResult,
@@ -502,6 +581,59 @@ class TrainingPipeline:
         dvc_lock_hash = self._resolve_dvc_lock_hash(self._dvc_lock_path)
         schema_hash = compute_combined_schema_hash(
             [FEATURE_GROUP_CONTRACTS[group] for group in self._domain_spec.feature_groups]
+        )
+        gate_flags: dict[str, bool] = {
+            "gate_passed": gate_result.passed,
+            "parity_passed": gate_result.parity_passed,
+            "convergence_passed": gate_result.convergence_passed,
+            "nan_inf_passed": gate_result.nan_inf_passed,
+            "value_skew_passed": gate_result.value_skew_passed,
+            "serving_smoke_passed": gate_result.serving_smoke_passed,
+            "fairness_passed": gate_result.fairness_passed,
+            "champion_comparison_passed": gate_result.champion_comparison_passed,
+        }
+        metrics: dict[str, float] = {
+            "roc_auc": gate_result.roc_auc,
+            "default_recall": gate_result.default_recall,
+            "brier_score": gate_result.brier_score,
+            "min_cohort_recall": gate_result.min_cohort_recall,
+            "max_cohort_recall_gap": gate_result.max_cohort_recall_gap,
+            "rows_used": float(len(df)),
+        }
+        if gate_result.onnx_max_abs_diff is not None:
+            metrics["onnx_max_abs_diff"] = float(gate_result.onnx_max_abs_diff)
+        for flag_name, flag_val in gate_flags.items():
+            metrics[f"flag_{flag_name}"] = 1.0 if flag_val else 0.0
+        for slice_metric in gate_result.cohort_slices:
+            if slice_metric.evaluated and slice_metric.recall is not None:
+                metrics[f"cohort_{slice_metric.dimension}_{slice_metric.cohort}_recall"] = (
+                    slice_metric.recall
+                )
+
+        params: dict[str, str] = {
+            "model_name": self.model_name,
+            "store_type": self.store_type,
+            "domain": self.domain,
+            "target_column": self._domain_spec.target_column,
+            "feature_view_name": self._domain_spec.feature_view_name,
+            "feature_groups": ",".join(self._domain_spec.feature_groups),
+            "test_size": str(test_size),
+            "random_state": str(random_state),
+            "num_boost_round": str(num_boost_round),
+            "rows_used": str(len(df)),
+            "train_rows": str(train_rows),
+            "holdout_rows": str(holdout_rows),
+            "encoded_feature_count": str(len(self.preprocessor.feature_names)),
+            "gate_min_roc_auc": str(self._gate_config.min_roc_auc),
+            "gate_min_default_recall": str(self._gate_config.min_default_recall),
+            "gate_max_brier_score": str(self._gate_config.max_brier_score),
+            "gate_max_cohort_recall_gap": str(self._gate_config.max_cohort_recall_gap),
+        }
+        model_description = (
+            f"[{self.store_type.upper()} | {self.domain.upper()}] "
+            f"{self._domain_spec.feature_spec.description} "
+            f"(Target: `{self._domain_spec.target_column}`, "
+            f"Reference: `{self._domain_spec.feature_spec.tutorial_source}`)"
         )
         return RegisteredModel(
             model_name=self.model_name,
@@ -529,13 +661,17 @@ class TrainingPipeline:
             cloud_provider=self._cloud_provider,
             cloud_trigger_event=self._trigger_event,
             cloud_workflow_run_id=self._workflow_run_id,
-            metrics={
-                "roc_auc": gate_result.roc_auc,
-                "default_recall": gate_result.default_recall,
-                "brier_score": gate_result.brier_score,
-                "min_cohort_recall": gate_result.min_cohort_recall,
-                "max_cohort_recall_gap": gate_result.max_cohort_recall_gap,
-            },
+            store_type=self.store_type,
+            domain=self.domain,
+            target_column=self._domain_spec.target_column,
+            feature_groups=self._domain_spec.feature_groups,
+            gate_passed=gate_result.passed,
+            gate_reasons=gate_result.reasons,
+            gate_flags=MappingProxyType(gate_flags),
+            params=MappingProxyType(params),
+            model_description=model_description,
+            validation_report_path=report_path,
+            metrics=MappingProxyType(metrics),
         )
 
     @staticmethod

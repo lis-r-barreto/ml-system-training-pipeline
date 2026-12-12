@@ -141,9 +141,20 @@ class MlflowModelRegistry:
 
         tags = self._build_lineage_tags(model, artifact_paths)
         experiment_id = self._ensure_experiment()
-        run = self._client.create_run(experiment_id=experiment_id, tags=tags)
+        run_name = (
+            f"{model.model_name} | {model.store_type}/{model.domain} | {model.run_id}"
+            if model.store_type and model.domain
+            else f"{model.model_name} | {model.run_id}"
+        )
+        run = self._client.create_run(
+            experiment_id=experiment_id,
+            run_name=run_name,
+            tags=tags,
+        )
         mlflow_run_id = run.info.run_id
         try:
+            for param_name, param_value in model.params.items():
+                self._client.log_param(mlflow_run_id, param_name, param_value)
             for metric_name, metric_value in model.metrics.items():
                 self._client.log_metric(mlflow_run_id, metric_name, float(metric_value))
             for path in artifact_paths.values():
@@ -152,17 +163,27 @@ class MlflowModelRegistry:
                     str(path),
                     artifact_path=_ARTIFACT_BUNDLE_DIR,
                 )
+            if model.validation_report_path:
+                report_path = Path(model.validation_report_path)
+                if report_path.is_file():
+                    self._client.log_artifact(
+                        mlflow_run_id,
+                        str(report_path),
+                        artifact_path=_ARTIFACT_BUNDLE_DIR,
+                    )
         except Exception:
             self._client.set_terminated(mlflow_run_id, status="FAILED")
             raise
         self._client.set_terminated(mlflow_run_id, status="FINISHED")
 
-        self._ensure_registered_model(model.model_name)
+        self._ensure_registered_model(model.model_name, description=model.model_description)
+        version_description = self._build_version_description(model)
         mv = self._client.create_model_version(
             name=model.model_name,
             source=f"runs:/{mlflow_run_id}/{_ARTIFACT_BUNDLE_DIR}",
             run_id=mlflow_run_id,
             tags=tags,
+            description=version_description,
         )
         version_int = int(mv.version)
         self._client.set_registered_model_alias(model.model_name, "challenger", str(version_int))
@@ -231,6 +252,7 @@ class MlflowModelRegistry:
             self._client.set_model_version_tag(
                 model_name, str(challenger_version), "validation_summary", validation_summary
             )
+        self._client.set_model_version_tag(model_name, str(challenger_version), "promoted", "true")
 
         previous_version: int | None = None
         try:
@@ -343,12 +365,14 @@ class MlflowModelRegistry:
             )
         )
 
-    def _ensure_registered_model(self, model_name: str) -> None:
+    def _ensure_registered_model(self, model_name: str, *, description: str | None = None) -> None:
         try:
-            self._client.create_registered_model(model_name)
+            self._client.create_registered_model(model_name, description=description)
         except MlflowException as exc:
             if exc.error_code != "RESOURCE_ALREADY_EXISTS":
                 raise
+            if description:
+                self._client.update_registered_model(model_name, description=description)
 
     def _delete_alias_if_present(self, model_name: str, alias: str) -> None:
         try:
@@ -390,11 +414,50 @@ class MlflowModelRegistry:
             "cloud_provider": model.cloud_provider,
             "cloud_trigger_event": model.cloud_trigger_event,
             "cloud_workflow_run_id": model.cloud_workflow_run_id,
+            "store_type": model.store_type,
+            "domain": model.domain,
+            "target_column": model.target_column,
+            "feature_groups": ",".join(model.feature_groups) if model.feature_groups else None,
+            "gate_passed": (
+                "true"
+                if model.gate_passed is True
+                else ("false" if model.gate_passed is False else None)
+            ),
+            "gate_status": (
+                "PASSED"
+                if model.gate_passed is True
+                else ("BLOCKED" if model.gate_passed is False else None)
+            ),
+            "gate_reasons": (
+                "; ".join(model.gate_reasons)
+                if model.gate_reasons
+                else ("none" if model.gate_passed is not None else None)
+            ),
+            "promoted": "false",
         }
         for key, value in optional_tags.items():
             if value is not None:
                 tags[key] = value
+        for flag_name, flag_value in model.gate_flags.items():
+            tags[f"flag_{flag_name}"] = "true" if flag_value else "false"
         return tags
+
+    @staticmethod
+    def _build_version_description(model: RegisteredModel) -> str | None:
+        parts: list[str] = []
+        if model.model_description:
+            parts.append(model.model_description)
+        if model.gate_passed is not None:
+            status = "PASSED" if model.gate_passed else "BLOCKED"
+            parts.append(f"Gate: {status}")
+            if model.gate_reasons:
+                parts.append(f"Reasons: {'; '.join(model.gate_reasons)}")
+        auc = model.metrics.get("roc_auc")
+        recall = model.metrics.get("default_recall")
+        brier = model.metrics.get("brier_score")
+        if auc is not None and recall is not None and brier is not None:
+            parts.append(f"Metrics: AUC={auc:.3f}, Recall={recall:.3f}, Brier={brier:.3f}")
+        return " | ".join(parts) if parts else None
 
     def _hydrate_model_version(self, mv: ModelVersion, *, status: str) -> RegisteredModel:
         tags = mv.tags or {}
