@@ -172,7 +172,9 @@ class MlflowModelRegistry:
                         str(report_path),
                         artifact_path=_ARTIFACT_BUNDLE_DIR,
                     )
-            if model.native_model_obj is not None:
+            if model.native_model_obj is not None and not self.tracking_uri.startswith(
+                "sqlite:///"
+            ):
                 mlflow.set_tracking_uri(self.tracking_uri)
                 mlflow.set_experiment(self.experiment_name)
                 with mlflow.start_run(run_id=mlflow_run_id):

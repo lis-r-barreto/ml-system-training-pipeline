@@ -766,7 +766,7 @@ class TrainingPipeline:
     def _configure_mlflow_tracing(self) -> bool:
         tracking_uri = getattr(self.model_registry, "tracking_uri", None)
         experiment_name = getattr(self.model_registry, "experiment_name", None)
-        if not tracking_uri or not experiment_name:
+        if not tracking_uri or not experiment_name or str(tracking_uri).startswith("sqlite:///"):
             return False
         import mlflow
 
