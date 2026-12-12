@@ -1,0 +1,14 @@
+stages:
+  train_credit_risk:
+    cmd: python -m financial_training_pipeline.training.pipeline --repo-path feature_repo --data-dir feature_repo/data --artifact-dir artifacts/models --model ${credit_risk.model_name} --test-size ${credit_risk.training.test_size} --seed ${credit_risk.training.random_state} --num-boost-round ${credit_risk.training.num_boost_round}
+    deps:
+      - configs/credit_risk.yaml
+      - src/financial_training_pipeline/core/preprocessor.py
+      - src/financial_training_pipeline/training/gates.py
+      - src/financial_training_pipeline/training/pipeline.py
+    params:
+      - credit_risk.model_name
+      - credit_risk.training
+    outs:
+      - artifacts/models:
+          persist: true
