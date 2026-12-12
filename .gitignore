@@ -100,3 +100,4 @@ artifacts/
 mlruns/
 mlartifacts/
 .coverage
+.demos/
