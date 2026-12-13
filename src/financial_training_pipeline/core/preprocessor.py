@@ -153,15 +153,33 @@ class TabularPreprocessor:
         return self.transform(df)
 
     def save(self, path: str | Path) -> None:
-        if not self.is_fitted:
+        if self._fitted is None:
             raise RuntimeError("nothing to save: preprocessor not fitted")
         target_path = Path(path)
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        joblib.dump(self._fitted, target_path)
+        payload = {
+            "format_version": 2,
+            "transformer": self._fitted.transformer,
+            "input_columns": tuple(self._fitted.input_columns),
+            "feature_names": tuple(self._fitted.feature_names),
+            "target_column": self._fitted.target_column,
+            "fitted_at": self._fitted.fitted_at,
+        }
+        joblib.dump(payload, target_path)
 
     @classmethod
     def load(cls, path: str | Path) -> TabularPreprocessor:
-        bundle = joblib.load(Path(path))
+        loaded = joblib.load(Path(path))
+        if isinstance(loaded, dict):
+            bundle = PreprocessorBundle(
+                transformer=loaded["transformer"],
+                input_columns=tuple(loaded["input_columns"]),
+                feature_names=tuple(loaded["feature_names"]),
+                target_column=str(loaded["target_column"]),
+                fitted_at=str(loaded["fitted_at"]),
+            )
+        else:
+            bundle = loaded
         instance = cls()
         instance._fitted = bundle
         return instance
